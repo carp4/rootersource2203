@@ -46,6 +46,7 @@ proto_464xlat_setup() {
 	ip -6 rule del from all lookup local
 	ip -6 rule add from all lookup local pref 1
 	ip -6 rule add to $ip6addr lookup prelocal pref 0
+	ip -6 rule add from $ip6addr lookup main pref 100
 	echo "$ip6addr" > /tmp/464-$cfg-anycast
 
 	proto_init_update "$link" 1
@@ -93,6 +94,7 @@ proto_464xlat_teardown() {
 
 	rm -rf /tmp/464-$cfg-anycast
 	[ -n "$ip6addr" ] && ip -6 rule del to $ip6addr lookup prelocal
+	[ -n "$ip6addr" ] && ip -6 rule del from $ip6addr lookup main pref 100
 
 	if [ -z "$(ls /tmp/464-*-anycast 2>&-)" ]; then
 		ip -6 rule del from all lookup local
