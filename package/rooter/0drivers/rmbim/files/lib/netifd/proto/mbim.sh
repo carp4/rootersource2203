@@ -522,6 +522,7 @@ _proto_mbim_setup() {
 			proto_add_dynamic_defaults
 			json_close_object
 			ubus call network add_dynamic "$(json_dump)"
+			clat_created=1
 		fi
 	fi
 
@@ -626,7 +627,7 @@ _proto_mbim_setup() {
 			if [ "$ipv6" = 0 ]; then
 				uci add_list mwan3.wan$INTER.track_ip='ipv6.google.com'
 			fi
-			uci set mwan3.CLAT$INTER.enabled=0
+			uci set mwan3.CLAT$INTER.enabled=${clat_created:-0}
 			log "IPv6"
 		else
 			uci set mwan3.wan$INTER.family='ipv4'
