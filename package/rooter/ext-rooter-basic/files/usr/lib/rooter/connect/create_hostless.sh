@@ -363,6 +363,30 @@ addv6() {
 	ifup wan$INTER"_6"
 }
 
+addclat() {
+	# IPv6-only ECM: create the same CLAT<n> dynamic interface QMI/MBIM use.
+	# 464xlat.sh derives a per-modem ULA anycast from the name and registers
+	# 192.0.0.1/32 so mwan3 2.11 can find an IPv4 source on the tracked device.
+	. /lib/functions.sh
+	. /lib/netifd/netifd-proto.sh
+	log "Adding 464XLAT (CLAT) dynamic interface for IPv6-only modem"
+
+	json_init
+	json_add_string name "CLAT$INTER"
+	json_add_string proto "464xlat"
+	json_add_string tunlink "wan${INTER}_6"
+	json_add_string zone "wan"
+	json_close_object
+	ubus call network add_dynamic "$(json_dump)"
+
+	if [ -e /etc/config/mwan3 ]; then
+		uci set mwan3.CLAT$INTER.enabled=1
+		uci set mwan3.wan$INTER.enabled=0
+		uci commit mwan3
+		/usr/sbin/mwan3 restart
+	fi
+}
+
 fcc_unlock() {
 	VENDOR_ID_HASH="3df8c719"
 	ATCMDD="at+gtfcclockgen"
@@ -754,6 +778,37 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 				else
 					uci set mwan3.wan$INTER.enabled=0
 				fi
+				uci commit mwan3
+				/usr/sbin/mwan3 restart
+			fi
+		fi
+		# IPv6-only detection for the preserved data session: decide from the
+		# modem's PDP addresses, the same source QMI and MBIM use. Plain
+		# AT+CGPADDR is read-only - the modem owns the session here, so there
+		# is no AT+CGPIAF write and no wait for addresses on the netdev.
+		PC4=""
+		PC6=""
+		if [ -n "$CPORT" ]; then
+			ATCMDD="AT+CGPADDR"
+			OX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
+			OX=$(echo "$OX" | grep "^+CGPADDR: $CID,")
+			first=$(echo "$OX" | cut -d, -f2 | tr -d '"')
+			if echo "$first" | grep -q ":"; then
+				PC6=$first
+			else
+				PC4=$first
+				sec=$(echo "$OX" | cut -d, -f3 | tr -d '"')
+				echo "$sec" | grep -q ":" && PC6=$sec
+			fi
+			log "Preserved PDP address(es): $PC4 $PC6"
+		fi
+		if [ -z "$PC4" -a -n "$PC6" ]; then
+			addclat
+		elif [ -n "$PC4" ] || [ -n "$PC6" ]; then
+			if [ -e /etc/config/mwan3 ]; then
+				uci set mwan3.wan$INTER.enabled=1
+				uci set mwan3.wan${INTER}_6.enabled=1
+				uci set mwan3.CLAT$INTER.enabled=0
 				uci commit mwan3
 				/usr/sbin/mwan3 restart
 			fi
@@ -1369,6 +1424,21 @@ if [ -e /etc/config/mwan3 ]; then
 		else
 			uci set mwan3.wan$INTER.enabled=0
 		fi
+		uci commit mwan3
+		/usr/sbin/mwan3 restart
+	fi
+fi
+
+# IPv6-only ECM (normal path): get_ip()/check_ip() already parsed the modem's
+# PDP addresses, so only add CLAT when v6 is present and there is no real v4
+# PDP. wan${INTER}_6 must exist; addclat() relies on its host dependency.
+if [ -z "$ip4" -a -n "$ip6" ] && uci -q get network.wan${INTER}_6 >/dev/null 2>&1; then
+	addclat
+else
+	if [ -e /etc/config/mwan3 ]; then
+		uci set mwan3.wan$INTER.enabled=1
+		uci set mwan3.wan${INTER}_6.enabled=1
+		uci set mwan3.CLAT$INTER.enabled=0
 		uci commit mwan3
 		/usr/sbin/mwan3 restart
 	fi
