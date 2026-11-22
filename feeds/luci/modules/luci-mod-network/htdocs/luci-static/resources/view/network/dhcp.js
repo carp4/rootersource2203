@@ -280,7 +280,7 @@ return view.extend({
 
 		o = s.taboption('general', form.DynamicList, 'server',
 			_('DNS forwardings'),
-			_('List of upstream resolvers to forward queries to.'));
+			_('List of DNS servers to forward requests to. Public DNS recommended with MWAN3 loadbalancing/failover'));
 		o.optional = true;
 		o.placeholder = '/example.org/10.1.2.3';
 		o.validate = validateServerSpec;
