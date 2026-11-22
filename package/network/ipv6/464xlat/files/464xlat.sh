@@ -109,7 +109,10 @@ proto_464xlat_setup() {
 	echo "$ip6addr" > /tmp/464-$cfg-anycast
 
 	proto_init_update "$link" 1
-	proto_add_ipv4_route "0.0.0.0" 0 "" "" 2048
+	# mwan3 2.11 resolves a per-interface IPv4 source for trackers. 192.0.0.1
+	# is the CLAT v4 address / SNAT target, so register it with netifd here.
+	proto_add_ipv4_address "192.0.0.1" "32"
+	proto_add_ipv4_route "0.0.0.0" 0 "" "" 5
 	proto_add_ipv6_route $ip6addr 128 "" "" "" "" 128
 
 	proto_add_data
