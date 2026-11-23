@@ -265,29 +265,53 @@ get_tty_fix() {
 	CPORT=$(echo "$TTYDEVS" | cut -d' ' -f"$POS" | grep -o "[[:digit:]]\+")
 }
 
-# Strict, read-only validators for PDP address tokens. A blind cut -f2 on a
-# multi-address +CGPADDR reply can concatenate several fields into one string;
-# accepting that as an IPv4 PDP would tear down a working CLAT on an IPv6-only
-# SIM. Validate the whole token, never a substring.
-valid_pdp4() {
-	local octet
-	[ "$(echo "$1" | tr -cd . | wc -c)" -eq 3 ] || return 1
-	for octet in $(echo "$1" | tr . ' '); do
-		case "$octet" in
-			''|*[!0-9]*) return 1 ;;
-		esac
-		[ "${#octet}" -le 3 ] || return 1
-		[ "$octet" -le 255 ] || return 1
-	done
-	return 0
-}
+# Classify one PDP address token by shape. Emits "4:<addr>" for IPv4,
+# "6:<addr>" for IPv6 (hex or 16-octet dotted-decimal), nothing for unknown.
+#
+# AT+CGPADDR uses the AT+CGPIAF default representation: a 128-bit IPv6 address
+# is returned as 16 dotted-decimal octets, not hex. IPv6_decTOhex() converts
+# that form. Validate every octet numerically before it runs shell arithmetic.
+#
+# A blind cut -f2 on a multi-address reply can concatenate fields, so the whole
+# token is validated; an unknown shape fails open rather than guessing a
+# family (a wrong IPv4 guess would tear down a working CLAT on an IPv6 SIM).
+classify_pdp_token() {
+	local token="$1"
+	local dots octet n
 
-valid_pdp6() {
-	case "$1" in
-		''|*[!0-9a-fA-F:]*) return 1 ;;
-	esac
-	echo "$1" | grep -q ':' || return 1
-	echo "$1" | grep -q '[0-9a-fA-F]' || return 1
+	[ -n "$token" ] || return 0
+
+	dots=$(echo "$token" | tr -cd . | wc -c)
+
+	if [ "$dots" -eq 3 ] || [ "$dots" -eq 15 ]; then
+		n=0
+		for octet in $(echo "$token" | tr . ' '); do
+			n=$((n + 1))
+			case "$octet" in
+				''|*[!0-9]*) return 0 ;;
+			esac
+			[ "${#octet}" -le 3 ] || return 0
+			[ "$octet" -le 255 ] || return 0
+		done
+		[ "$n" -eq $((dots + 1)) ] || return 0
+		if [ "$dots" -eq 3 ]; then
+			echo "4:$token"
+		else
+			echo "6:$(IPv6_decTOhex "$token")"
+		fi
+		return 0
+	fi
+
+	if [ "$dots" -eq 0 ]; then
+		case "$token" in
+			''|*[!0-9a-fA-F:]*) return 0 ;;
+		esac
+		echo "$token" | grep -q ':' || return 0
+		echo "$token" | grep -q '[0-9a-fA-F]' || return 0
+		echo "6:$token"
+		return 0
+	fi
+
 	return 0
 }
 
@@ -810,8 +834,8 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 		fi
 		# IPv6-only detection for the preserved data session. The modem owns
 		# the PDP context here, so this stays read-only: no AT+CGPIAF write.
-		# Parse every +CGPADDR field strictly; a blind cut -f2 concatenates
-		# multiple addresses and can look like an IPv4-only PDP.
+		# Classify every address field as a whole; a blind cut -f2 concatenates
+		# fields and can look like an IPv4-only PDP.
 		PC4=""
 		PC6=""
 		if [ -n "$CPORT" ]; then
@@ -819,13 +843,31 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 			OX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
 			OX=$(echo "$OX" | grep "^+CGPADDR: $CID,")
 			for ADDR in $(echo "$OX" | cut -d, -f2- | tr -d '"' | tr ',' ' '); do
-				if valid_pdp4 "$ADDR"; then
-					[ -n "$PC4" ] || PC4="$ADDR"
-				elif valid_pdp6 "$ADDR"; then
-					[ -n "$PC6" ] || PC6="$ADDR"
-				fi
+				KIND=$(classify_pdp_token "$ADDR")
+				case "$KIND" in
+					4:*) [ -n "$PC4" ] || PC4="${KIND#4:}" ;;
+					6:*) [ -n "$PC6" ] || PC6="${KIND#6:}" ;;
+				esac
 			done
 			log "Preserved PDP address(es): $PC4 $PC6"
+
+			# Some modems do not answer CGPADDR for the active CID. Fall back
+			# to the read-only 3GPP CGCONTRDP query before deciding. It is a
+			# capability-gated attempt: failure is non-fatal and leaves
+			# PC4/PC6 empty so the existing leave branch runs.
+			if [ -z "$PC4" ] && [ -z "$PC6" ]; then
+				ATCMDD="AT+CGCONTRDP=$CID"
+				CX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
+				CX=$(echo "$CX" | grep "^+CGCONTRDP: $CID,")
+				for ADDR in $(echo "$CX" | cut -d, -f3 | tr -d '"' | tr '/+^;' '    '); do
+					KIND=$(classify_pdp_token "$ADDR")
+					case "$KIND" in
+						4:*) [ -n "$PC4" ] || PC4="${KIND#4:}" ;;
+						6:*) [ -n "$PC6" ] || PC6="${KIND#6:}" ;;
+					esac
+				done
+				log "Preserved PDP address(es) via CGCONTRDP: $PC4 $PC6"
+			fi
 		fi
 		# A valid IPv4 means dual-stack or IPv4-only and always retires CLAT,
 		# with or without IPv6. Only a global-unicast IPv6 with no IPv4 gets a
@@ -845,13 +887,7 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 			addclat
 		elif [ "$CLAT_ACTION" = "retire" ]; then
 			# Never leave a CLAT up unless this is a global-v6-only PDP.
-			if [ -e /etc/config/mwan3 ]; then
-				uci set mwan3.wan$INTER.enabled=1
-				uci set mwan3.wan${INTER}_6.enabled=1
-				uci set mwan3.CLAT$INTER.enabled=0
-				uci commit mwan3
-				/usr/sbin/mwan3 restart
-			fi
+			$ROOTER/connect/retire_clat.sh "$INTER"
 		fi
 		exit 0
 	fi
