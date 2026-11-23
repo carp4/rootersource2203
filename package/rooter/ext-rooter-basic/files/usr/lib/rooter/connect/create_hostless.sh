@@ -265,6 +265,32 @@ get_tty_fix() {
 	CPORT=$(echo "$TTYDEVS" | cut -d' ' -f"$POS" | grep -o "[[:digit:]]\+")
 }
 
+# Strict, read-only validators for PDP address tokens. A blind cut -f2 on a
+# multi-address +CGPADDR reply can concatenate several fields into one string;
+# accepting that as an IPv4 PDP would tear down a working CLAT on an IPv6-only
+# SIM. Validate the whole token, never a substring.
+valid_pdp4() {
+	local octet
+	[ "$(echo "$1" | tr -cd . | wc -c)" -eq 3 ] || return 1
+	for octet in $(echo "$1" | tr . ' '); do
+		case "$octet" in
+			''|*[!0-9]*) return 1 ;;
+		esac
+		[ "${#octet}" -le 3 ] || return 1
+		[ "$octet" -le 255 ] || return 1
+	done
+	return 0
+}
+
+valid_pdp6() {
+	case "$1" in
+		''|*[!0-9a-fA-F:]*) return 1 ;;
+	esac
+	echo "$1" | grep -q ':' || return 1
+	echo "$1" | grep -q '[0-9a-fA-F]' || return 1
+	return 0
+}
+
 get_ip() {
 	ATCMDD="AT+CGPIAF=1,1,1,0;+CGPADDR"
 	OX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
@@ -782,29 +808,43 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 				/usr/sbin/mwan3 restart
 			fi
 		fi
-		# IPv6-only detection for the preserved data session: decide from the
-		# modem's PDP addresses, the same source QMI and MBIM use. Plain
-		# AT+CGPADDR is read-only - the modem owns the session here, so there
-		# is no AT+CGPIAF write and no wait for addresses on the netdev.
+		# IPv6-only detection for the preserved data session. The modem owns
+		# the PDP context here, so this stays read-only: no AT+CGPIAF write.
+		# Parse every +CGPADDR field strictly; a blind cut -f2 concatenates
+		# multiple addresses and can look like an IPv4-only PDP.
 		PC4=""
 		PC6=""
 		if [ -n "$CPORT" ]; then
 			ATCMDD="AT+CGPADDR"
 			OX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
 			OX=$(echo "$OX" | grep "^+CGPADDR: $CID,")
-			first=$(echo "$OX" | cut -d, -f2 | tr -d '"')
-			if echo "$first" | grep -q ":"; then
-				PC6=$first
-			else
-				PC4=$first
-				sec=$(echo "$OX" | cut -d, -f3 | tr -d '"')
-				echo "$sec" | grep -q ":" && PC6=$sec
-			fi
+			for ADDR in $(echo "$OX" | cut -d, -f2- | tr -d '"' | tr ',' ' '); do
+				if valid_pdp4 "$ADDR"; then
+					[ -n "$PC4" ] || PC4="$ADDR"
+				elif valid_pdp6 "$ADDR"; then
+					[ -n "$PC6" ] || PC6="$ADDR"
+				fi
+			done
 			log "Preserved PDP address(es): $PC4 $PC6"
 		fi
-		if [ -z "$PC4" -a -n "$PC6" ]; then
+		# A valid IPv4 means dual-stack or IPv4-only and always retires CLAT,
+		# with or without IPv6. Only a global-unicast IPv6 with no IPv4 gets a
+		# CLAT (QMI/MBIM v6cap=1). Nothing parsed -> leave state unchanged:
+		# a malformed reply must not take IPv4 dark on an IPv6-only SIM.
+		CLAT_ACTION=retire
+		if [ -z "$PC4" -a -z "$PC6" ]; then
+			log "Preserved PDP addresses unparseable; leaving CLAT state unchanged"
+			CLAT_ACTION=leave
+		elif [ -n "$PC6" ] && [ -z "$PC4" ]; then
+			case "$PC6" in
+				[23]*) CLAT_ACTION=add ;;
+				*) log "Preserved IPv6 is not global unicast; no CLAT" ;;
+			esac
+		fi
+		if [ "$CLAT_ACTION" = "add" ]; then
 			addclat
-		elif [ -n "$PC4" ] || [ -n "$PC6" ]; then
+		elif [ "$CLAT_ACTION" = "retire" ]; then
+			# Never leave a CLAT up unless this is a global-v6-only PDP.
 			if [ -e /etc/config/mwan3 ]; then
 				uci set mwan3.wan$INTER.enabled=1
 				uci set mwan3.wan${INTER}_6.enabled=1
