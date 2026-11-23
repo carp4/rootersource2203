@@ -761,9 +761,10 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 		rm -f /tmp/usbwait
 		# ROOter-side post-connect steps run in the SAME order as the normal
 		# path (handlettl right after the ECM port is mapped): TTL/HL + CAKE
-		# are applied before connection status is flagged, so the chkconn
-		# watcher's 'Normal Exit' stays the last log line, matching the normal
-		# path (connected=1 is written after the TTL block, not before it).
+		# are applied before connection status is flagged. The separate
+		# chkconn watchdog logs 'Normal Exit' as soon as connected=1 is set,
+		# which is BEFORE this branch finishes its mwan3 restart and PDP/CLAT
+		# work; that line is not an end-of-script marker.
 		# AT-side machinery is never replicated here - the modem already owns
 		# the session.
 		hostless=$(uci -q get modem.modeminfo$CURRMODEM.hostless)
@@ -803,8 +804,9 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 		ln -s $ROOTER/connect/conmon.sh $ROOTER_LINK/con_monitor$CURRMODEM
 		$ROOTER_LINK/con_monitor$CURRMODEM $CURRMODEM &
 		# Connection status is flagged only AFTER the ROOter-side post-connect
-		# steps (mirroring the normal path) so the chkconn watcher's
-		# 'Normal Exit' always lands after TTL/HL/PostConnect/TimeZone logs.
+		# steps (mirroring the normal path), so the watchdog's 'Normal Exit'
+		# lands after TTL/HL/PostConnect/TimeZone logs but before the mwan3
+		# restart and PDP/CLAT decision below.
 		uci set modem.modem$CURRMODEM.connected=1
 		uci commit modem
 		if [ $SP -gt 0 ]; then
@@ -838,6 +840,7 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 		# fields and can look like an IPv4-only PDP.
 		PC4=""
 		PC6=""
+		log "Checking preserved PDP addresses for CLAT decision"
 		if [ -n "$CPORT" ]; then
 			ATCMDD="AT+CGPADDR"
 			OX=$($ROOTER/gcom/gcom-locked "/dev/ttyUSB$CPORT" "run-at.gcom" "$CURRMODEM" "$ATCMDD")
@@ -883,12 +886,15 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 				*) log "Preserved IPv6 is not global unicast; no CLAT" ;;
 			esac
 		fi
+		log "Preserved PDP CLAT decision: $CLAT_ACTION (ipv4='$PC4' ipv6='$PC6')"
 		if [ "$CLAT_ACTION" = "add" ]; then
 			addclat
 		elif [ "$CLAT_ACTION" = "retire" ]; then
 			# Never leave a CLAT up unless this is a global-v6-only PDP.
+			log "Retiring CLAT$INTER (usable IPv4 present in PDP)"
 			$ROOTER/connect/retire_clat.sh "$INTER"
 		fi
+		log "Preserved connection setup complete"
 		exit 0
 	fi
 fi
