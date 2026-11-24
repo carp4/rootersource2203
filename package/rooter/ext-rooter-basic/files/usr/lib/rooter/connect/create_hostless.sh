@@ -419,6 +419,22 @@ addclat() {
 	# 192.0.0.1/32 so mwan3 2.11 can find an IPv4 source on the tracked device.
 	. /lib/functions.sh
 	. /lib/netifd/netifd-proto.sh
+
+	# 464xlat needs its tunlink up before the dynamic interface is registered:
+	# setup fails with no retry when wan${INTER}_6 is still coming up. The
+	# preserved path reaches here ~9 s after addv6() fires ifup, while the
+	# cold path has ~165 lines of AT work in between and normally finds it
+	# already up. Wait in both paths so CLAT is never created on a down link.
+	w6cnt=0
+	while ! ifstatus wan${INTER}_6 2>/dev/null | grep -q '"up": true'; do
+		w6cnt=$((w6cnt+1))
+		if [ "$w6cnt" -ge 30 ]; then
+			log "wan${INTER}_6 not up after 30s - not adding CLAT$INTER"
+			return 1
+		fi
+		sleep 1
+	done
+
 	log "Adding 464XLAT (CLAT) dynamic interface for IPv6-only modem"
 
 	json_init
@@ -566,6 +582,19 @@ if [ $SP -gt 0 ]; then
 	uci set modem.modem$CURRMODEM.commport=$CPORT
 	uci commit modem
 
+	# Preserved-session fast path. Decide it here, before preconnect and
+	# bandmask, so a modem that is already carrying a PDP does not pay for the
+	# AT-side bring-up and only then get checked. The preserve block further
+	# down repeats the same read-only check and does the actual setup; this
+	# only records the decision so the bring-up below can be skipped.
+	ifname="$(if [ "$MATCH" ]; then for a in /sys/class/net/*; do readlink $a; done | grep "$MATCH"; fi | xargs -r basename)"
+	PRESERVE=$(uci -q get modem.modeminfo$CURRMODEM.preserve)
+	[ -z "$PRESERVE" ] && PRESERVE=1
+	PRESERVED=0
+	if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ] && modem_already_connected "$ifname"; then
+		PRESERVED=1
+	fi
+
 	$ROOTER/sms/check_sms.sh $CURRMODEM &
 
 	if [ -e /etc/config/wizard ]; then
@@ -579,6 +608,9 @@ if [ $SP -gt 0 ]; then
 		uci commit wizard
 	fi
 
+	# A preserved session skips the AT-side bring-up below. The preserve
+	# branch refreshes the band info itself instead.
+	if [ "$PRESERVED" != "1" ]; then
 	if [ -e $ROOTER/connect/preconnect.sh ]; then
 		$ROOTER/connect/preconnect.sh $CURRMODEM
 	fi
@@ -649,6 +681,8 @@ if [ $SP -gt 0 ]; then
 		fcc_unlock
 		$ROOTER/connect/bandmask $CURRMODEM 2
 		uci commit modem
+	fi
+	# end of the AT-side bring-up skipped for a preserved session
 	fi
 	if [ -e $ROOTER/simlock.sh ]; then
 		$ROOTER/simlock.sh $CURRMODEM
@@ -756,9 +790,17 @@ uci commit modem
 PRESERVE=$(uci -q get modem.modeminfo$CURRMODEM.preserve)
 [ -z "$PRESERVE" ] && PRESERVE=1
 if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
-	if modem_already_connected "$ifname"; then
+	if [ "$PRESERVED" = "1" ]; then
 		log "Preserving existing modem connection (no AT-command changes)"
 		rm -f /tmp/usbwait
+		# The AT-side bring-up is skipped for a preserved session, so the
+		# band info it normally refreshes is refreshed here instead, with the
+		# same call the normal path makes for this modem type.
+		case "$SP" in
+			4|8|9) $ROOTER/connect/bandmask $CURRMODEM 2 ;;
+			5) $ROOTER/connect/bandmask $CURRMODEM 1 ;;
+		esac
+		uci commit modem
 		# ROOter-side post-connect steps run in the SAME order as the normal
 		# path (handlettl right after the ECM port is mapped): TTL/HL + CAKE
 		# are applied before connection status is flagged. The separate
@@ -813,19 +855,6 @@ if [ "$PRESERVE" = "1" ] && [ -n "$ifname" ]; then
 					log "Set TimeZone"
 					$ROOTER/timezone.sh &
 				fi
-			fi
-		fi
-		CLB=1
-		if [ -e /etc/config/mwan3 ]; then
-			ENB=$(uci -q get mwan3.wan$INTER.enabled)
-			if [ ! -z "$ENB" ]; then
-				if [ "$CLB" = "1" ]; then
-					uci set mwan3.wan$INTER.enabled=1
-				else
-					uci set mwan3.wan$INTER.enabled=0
-				fi
-				uci commit mwan3
-				/usr/sbin/mwan3 restart
 			fi
 		fi
 		# IPv6-only detection for the preserved data session. The modem owns
